@@ -1,109 +1,173 @@
-"""Terraform HCL generation and orchestration for Entra ID resources."""
+"""Terraform HCL generation and subprocess orchestration for Entra ID resources."""
 
-from __future__ import annotations
-
-import logging
 import os
 import subprocess
+import logging
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_TERRAFORM_DIR = Path("terraform_workspaces")
+
+@dataclass
+class EntraUserConfig:
+    """Configuration for an Entra ID user resource."""
+
+    display_name: str
+    user_principal_name: str
+    mail_nickname: str
+    department: Optional[str] = None
+    job_title: Optional[str] = None
+    usage_location: str = "US"
+    licenses: list[str] = field(default_factory=list)
 
 
-class TerraformError(Exception):
-    """Raised when a Terraform operation fails."""
+@dataclass
+class EntraGroupConfig:
+    """Configuration for an Entra ID group resource."""
+
+    display_name: str
+    mail_nickname: str
+    description: Optional[str] = None
+    member_upns: list[str] = field(default_factory=list)
 
 
-class TerraformManager:
-    """Manages Terraform workspaces and HCL file generation for Entra ID resources."""
+class HCLBuilder:
+    """Builds Terraform HCL content for Entra ID resources."""
 
-    def __init__(self, workspace_root: Path = DEFAULT_TERRAFORM_DIR) -> None:
-        self.workspace_root = Path(workspace_root)
-        self.workspace_root.mkdir(parents=True, exist_ok=True)
-        logger.debug("TerraformManager initialised with workspace: %s", self.workspace_root)
+    AZUREAD_PROVIDER_BLOCK = (
+        'terraform {\n'
+        '  required_providers {\n'
+        '    azuread = {\n'
+        '      source  = "hashicorp/azuread"\n'
+        '      version = "~> 2.47"\n'
+        '    }\n'
+        '  }\n'
+        '}\n\n'
+        'provider "azuread" {}\n'
+    )
 
-    def workspace_path(self, user_id: str) -> Path:
-        """Return the workspace directory for a given user."""
-        return self.workspace_root / user_id
+    def build_user_resource(self, config: EntraUserConfig) -> str:
+        """Generate an azuread_user HCL resource block."""
+        resource_name = self._sanitize_resource_name(config.mail_nickname)
+        lines = [
+            f'resource "azuread_user" "{resource_name}" {{',
+            f'  display_name          = "{config.display_name}"',
+            f'  user_principal_name   = "{config.user_principal_name}"',
+            f'  mail_nickname         = "{config.mail_nickname}"',
+            f'  usage_location        = "{config.usage_location}"',
+            f'  force_password_change = true',
+            f'  password              = "{self._generate_temp_password(config.mail_nickname)}"',
+        ]
+        if config.department:
+            lines.append(f'  department = "{config.department}"')
+        if config.job_title:
+            lines.append(f'  job_title  = "{config.job_title}"')
+        lines.append('}')
+        return '\n'.join(lines)
 
-    def generate_user_hcl(self, user: dict[str, Any]) -> Path:
-        """Generate a Terraform HCL file for an Entra ID user.
+    def build_group_resource(self, config: EntraGroupConfig) -> str:
+        """Generate an azuread_group HCL resource block."""
+        resource_name = self._sanitize_resource_name(config.mail_nickname)
+        lines = [
+            f'resource "azuread_group" "{resource_name}" {{',
+            f'  display_name     = "{config.display_name}"',
+            f'  mail_nickname    = "{config.mail_nickname}"',
+            f'  security_enabled = true',
+        ]
+        if config.description:
+            lines.append(f'  description = "{config.description}"')
+        if config.member_upns:
+            member_ids = ', '.join(
+                f'azuread_user.{self._sanitize_resource_name(upn.split("@")[0])}.id'
+                for upn in config.member_upns
+            )
+            lines.append(f'  members = [{member_ids}]')
+        lines.append('}')
+        return '\n'.join(lines)
 
-        Args:
-            user: Dictionary containing user attributes such as
-                  ``display_name``, ``user_principal_name``, and ``department``.
+    def build_full_config(
+        self,
+        users: list[EntraUserConfig],
+        groups: list[EntraGroupConfig],
+    ) -> str:
+        """Assemble a complete Terraform configuration from users and groups."""
+        sections = [self.AZUREAD_PROVIDER_BLOCK]
+        for user in users:
+            sections.append(self.build_user_resource(user))
+        for group in groups:
+            sections.append(self.build_group_resource(group))
+        return '\n\n'.join(sections) + '\n'
 
-        Returns:
-            Path to the generated ``.tf`` file.
+    @staticmethod
+    def _sanitize_resource_name(name: str) -> str:
+        """Convert an arbitrary string into a valid Terraform resource identifier."""
+        return name.replace('-', '_').replace('.', '_').replace('@', '_').lower()
+
+    @staticmethod
+    def _generate_temp_password(seed: str) -> str:
+        """Produce a deterministic temporary password from a seed string.
+
+        WARNING: This is intentionally weak and should be rotated immediately
+        after first login. Do not use in production without rotation enforcement.
         """
-        user_id: str = user["user_principal_name"].replace("@", "_at_").replace(".", "_")
-        workspace = self.workspace_path(user_id)
-        workspace.mkdir(parents=True, exist_ok=True)
+        import hashlib
+        digest = hashlib.sha256(seed.encode()).hexdigest()[:8]
+        return f'Tmp!{digest}'
 
-        hcl_content = self._build_user_hcl(user)
-        hcl_path = workspace / "main.tf"
-        hcl_path.write_text(hcl_content, encoding="utf-8")
-        logger.info("Generated HCL for user '%s' at %s", user_id, hcl_path)
-        return hcl_path
 
-    def _build_user_hcl(self, user: dict[str, Any]) -> str:
-        """Render HCL content for a user resource."""
-        display_name = user.get("display_name", "")
-        upn = user["user_principal_name"]
-        department = user.get("department", "")
-        password = user.get("temp_password", "TempP@ss123!")
+class TerraformRunner:
+    """Executes Terraform CLI commands against a working directory."""
 
-        return (
-            'terraform {\n'
-            '  required_providers {\n'
-            '    azuread = {\n'
-            '      source  = "hashicorp/azuread"\n'
-            '      version = "~> 2.47"\n'
-            '    }\n'
-            '  }\n'
-            '}\n\n'
-            'provider "azuread" {}\n\n'
-            'resource "azuread_user" "user" {\n'
-            f'  display_name        = "{display_name}"\n'
-            f'  user_principal_name = "{upn}"\n'
-            f'  department          = "{department}"\n'
-            f'  password            = "{password}"\n'
-            '  force_password_change_on_next_login = true\n'
-            '}\n'
-        )
+    def __init__(self, working_dir: Path, timeout: int = 300) -> None:
+        self.working_dir = Path(working_dir)
+        self.timeout = timeout
+        self._hcl_builder = HCLBuilder()
 
-    def init(self, user_id: str) -> None:
-        """Run ``terraform init`` in the user workspace."""
-        self._run(["terraform", "init"], user_id)
+    def write_config(
+        self,
+        users: list[EntraUserConfig],
+        groups: list[EntraGroupConfig],
+        filename: str = "main.tf",
+    ) -> Path:
+        """Write generated HCL to the working directory and return the file path."""
+        self.working_dir.mkdir(parents=True, exist_ok=True)
+        hcl_content = self._hcl_builder.build_full_config(users, groups)
+        target = self.working_dir / filename
+        target.write_text(hcl_content, encoding="utf-8")
+        logger.debug("Wrote Terraform config to %s (%d bytes)", target, len(hcl_content))
+        return target
 
-    def apply(self, user_id: str) -> None:
-        """Run ``terraform apply -auto-approve`` in the user workspace."""
-        self._run(["terraform", "apply", "-auto-approve"], user_id)
+    def init(self) -> subprocess.CompletedProcess:
+        """Run `terraform init` in the working directory."""
+        return self._run(["terraform", "init", "-no-color"])
 
-    def destroy(self, user_id: str) -> None:
-        """Run ``terraform destroy -auto-approve`` in the user workspace."""
-        self._run(["terraform", "destroy", "-auto-approve"], user_id)
+    def plan(self, out_file: str = "tfplan") -> subprocess.CompletedProcess:
+        """Run `terraform plan` and save the plan to *out_file*."""
+        return self._run(["terraform", "plan", "-no-color", f"-out={out_file}"])
 
-    def _run(self, cmd: list[str], user_id: str) -> subprocess.CompletedProcess[str]:
-        """Execute a Terraform command inside the correct workspace."""
-        workspace = self.workspace_path(user_id)
-        if not workspace.exists():
-            raise TerraformError(f"Workspace not found for user '{user_id}': {workspace}")
+    def apply(self, plan_file: str = "tfplan") -> subprocess.CompletedProcess:
+        """Run `terraform apply` using a previously generated plan file."""
+        return self._run(["terraform", "apply", "-no-color", "-auto-approve", plan_file])
 
-        logger.info("Running: %s in %s", " ".join(cmd), workspace)
+    def destroy(self) -> subprocess.CompletedProcess:
+        """Run `terraform destroy` with auto-approval."""
+        return self._run(["terraform", "destroy", "-no-color", "-auto-approve"])
+
+    def _run(self, cmd: list[str]) -> subprocess.CompletedProcess:
+        """Execute a subprocess command, streaming output to the logger."""
+        logger.info("Running: %s", ' '.join(cmd))
         result = subprocess.run(
             cmd,
-            cwd=workspace,
+            cwd=self.working_dir,
             capture_output=True,
             text=True,
-            env={**os.environ},
+            timeout=self.timeout,
         )
+        if result.stdout:
+            logger.debug("stdout:\n%s", result.stdout.strip())
         if result.returncode != 0:
-            raise TerraformError(
-                f"Command {cmd} failed (exit {result.returncode}):\n{result.stderr}"
-            )
-        logger.debug("stdout: %s", result.stdout)
+            logger.error("Command failed (rc=%d):\n%s", result.returncode, result.stderr.strip())
+            result.check_returncode()
         return result
