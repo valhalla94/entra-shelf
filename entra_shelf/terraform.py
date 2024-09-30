@@ -1,173 +1,209 @@
-"""Terraform HCL generation and subprocess orchestration for Entra ID resources."""
+"""Terraform orchestration for Entra ID resource provisioning."""
 
-import os
-import subprocess
+import json
 import logging
-from dataclasses import dataclass, field
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass
-class EntraUserConfig:
-    """Configuration for an Entra ID user resource."""
-
-    display_name: str
-    user_principal_name: str
-    mail_nickname: str
-    department: Optional[str] = None
-    job_title: Optional[str] = None
-    usage_location: str = "US"
-    licenses: list[str] = field(default_factory=list)
+DEFAULT_TIMEOUT = 300  # 5 minutes
+TERRAFORM_BINARY = "terraform"
 
 
-@dataclass
-class EntraGroupConfig:
-    """Configuration for an Entra ID group resource."""
+class TerraformError(Exception):
+    """Raised when a Terraform operation fails."""
 
-    display_name: str
-    mail_nickname: str
-    description: Optional[str] = None
-    member_upns: list[str] = field(default_factory=list)
-
-
-class HCLBuilder:
-    """Builds Terraform HCL content for Entra ID resources."""
-
-    AZUREAD_PROVIDER_BLOCK = (
-        'terraform {\n'
-        '  required_providers {\n'
-        '    azuread = {\n'
-        '      source  = "hashicorp/azuread"\n'
-        '      version = "~> 2.47"\n'
-        '    }\n'
-        '  }\n'
-        '}\n\n'
-        'provider "azuread" {}\n'
-    )
-
-    def build_user_resource(self, config: EntraUserConfig) -> str:
-        """Generate an azuread_user HCL resource block."""
-        resource_name = self._sanitize_resource_name(config.mail_nickname)
-        lines = [
-            f'resource "azuread_user" "{resource_name}" {{',
-            f'  display_name          = "{config.display_name}"',
-            f'  user_principal_name   = "{config.user_principal_name}"',
-            f'  mail_nickname         = "{config.mail_nickname}"',
-            f'  usage_location        = "{config.usage_location}"',
-            f'  force_password_change = true',
-            f'  password              = "{self._generate_temp_password(config.mail_nickname)}"',
-        ]
-        if config.department:
-            lines.append(f'  department = "{config.department}"')
-        if config.job_title:
-            lines.append(f'  job_title  = "{config.job_title}"')
-        lines.append('}')
-        return '\n'.join(lines)
-
-    def build_group_resource(self, config: EntraGroupConfig) -> str:
-        """Generate an azuread_group HCL resource block."""
-        resource_name = self._sanitize_resource_name(config.mail_nickname)
-        lines = [
-            f'resource "azuread_group" "{resource_name}" {{',
-            f'  display_name     = "{config.display_name}"',
-            f'  mail_nickname    = "{config.mail_nickname}"',
-            f'  security_enabled = true',
-        ]
-        if config.description:
-            lines.append(f'  description = "{config.description}"')
-        if config.member_upns:
-            member_ids = ', '.join(
-                f'azuread_user.{self._sanitize_resource_name(upn.split("@")[0])}.id'
-                for upn in config.member_upns
-            )
-            lines.append(f'  members = [{member_ids}]')
-        lines.append('}')
-        return '\n'.join(lines)
-
-    def build_full_config(
-        self,
-        users: list[EntraUserConfig],
-        groups: list[EntraGroupConfig],
-    ) -> str:
-        """Assemble a complete Terraform configuration from users and groups."""
-        sections = [self.AZUREAD_PROVIDER_BLOCK]
-        for user in users:
-            sections.append(self.build_user_resource(user))
-        for group in groups:
-            sections.append(self.build_group_resource(group))
-        return '\n\n'.join(sections) + '\n'
-
-    @staticmethod
-    def _sanitize_resource_name(name: str) -> str:
-        """Convert an arbitrary string into a valid Terraform resource identifier."""
-        return name.replace('-', '_').replace('.', '_').replace('@', '_').lower()
-
-    @staticmethod
-    def _generate_temp_password(seed: str) -> str:
-        """Produce a deterministic temporary password from a seed string.
-
-        WARNING: This is intentionally weak and should be rotated immediately
-        after first login. Do not use in production without rotation enforcement.
-        """
-        import hashlib
-        digest = hashlib.sha256(seed.encode()).hexdigest()[:8]
-        return f'Tmp!{digest}'
+    def __init__(self, message: str, returncode: Optional[int] = None, stderr: Optional[str] = None):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
 
 
-class TerraformRunner:
-    """Executes Terraform CLI commands against a working directory."""
+class TerraformBinaryNotFoundError(TerraformError):
+    """Raised when the Terraform binary cannot be located on PATH."""
 
-    def __init__(self, working_dir: Path, timeout: int = 300) -> None:
-        self.working_dir = Path(working_dir)
+    def __init__(self):
+        super().__init__(
+            "Terraform binary not found. Please install Terraform and ensure it is available on PATH. "
+            "See https://developer.hashicorp.com/terraform/downloads for installation instructions."
+        )
+
+
+class TerraformTimeoutError(TerraformError):
+    """Raised when a Terraform subprocess exceeds the allowed timeout."""
+
+    def __init__(self, command: str, timeout: int):
+        super().__init__(
+            f"Terraform command '{command}' timed out after {timeout} seconds."
+        )
+        self.command = command
         self.timeout = timeout
-        self._hcl_builder = HCLBuilder()
 
-    def write_config(
-        self,
-        users: list[EntraUserConfig],
-        groups: list[EntraGroupConfig],
-        filename: str = "main.tf",
-    ) -> Path:
-        """Write generated HCL to the working directory and return the file path."""
-        self.working_dir.mkdir(parents=True, exist_ok=True)
-        hcl_content = self._hcl_builder.build_full_config(users, groups)
-        target = self.working_dir / filename
-        target.write_text(hcl_content, encoding="utf-8")
-        logger.debug("Wrote Terraform config to %s (%d bytes)", target, len(hcl_content))
-        return target
 
-    def init(self) -> subprocess.CompletedProcess:
-        """Run `terraform init` in the working directory."""
-        return self._run(["terraform", "init", "-no-color"])
+def _find_terraform_binary() -> str:
+    """Locate the Terraform binary on the system PATH.
 
-    def plan(self, out_file: str = "tfplan") -> subprocess.CompletedProcess:
-        """Run `terraform plan` and save the plan to *out_file*."""
-        return self._run(["terraform", "plan", "-no-color", f"-out={out_file}"])
+    Returns:
+        Absolute path to the Terraform binary.
 
-    def apply(self, plan_file: str = "tfplan") -> subprocess.CompletedProcess:
-        """Run `terraform apply` using a previously generated plan file."""
-        return self._run(["terraform", "apply", "-no-color", "-auto-approve", plan_file])
+    Raises:
+        TerraformBinaryNotFoundError: If the binary is not found.
+    """
+    binary_path = shutil.which(TERRAFORM_BINARY)
+    if binary_path is None:
+        raise TerraformBinaryNotFoundError()
+    logger.debug("Found Terraform binary at: %s", binary_path)
+    return binary_path
 
-    def destroy(self) -> subprocess.CompletedProcess:
-        """Run `terraform destroy` with auto-approval."""
-        return self._run(["terraform", "destroy", "-no-color", "-auto-approve"])
 
-    def _run(self, cmd: list[str]) -> subprocess.CompletedProcess:
-        """Execute a subprocess command, streaming output to the logger."""
-        logger.info("Running: %s", ' '.join(cmd))
+def _run_terraform(
+    args: list[str],
+    working_dir: Path,
+    timeout: int = DEFAULT_TIMEOUT,
+    env: Optional[dict] = None,
+) -> subprocess.CompletedProcess:
+    """Run a Terraform subprocess with the given arguments.
+
+    Args:
+        args: List of Terraform subcommand and flags, e.g. ["init"].
+        working_dir: Directory in which to run Terraform.
+        timeout: Maximum seconds to wait for the process to complete.
+        env: Optional environment variable overrides.
+
+    Returns:
+        CompletedProcess instance with stdout and stderr captured.
+
+    Raises:
+        TerraformBinaryNotFoundError: If Terraform is not installed.
+        TerraformTimeoutError: If the command exceeds the timeout.
+        TerraformError: If the command exits with a non-zero return code.
+    """
+    binary = _find_terraform_binary()
+    cmd = [binary] + args
+
+    process_env = os.environ.copy()
+    if env:
+        process_env.update(env)
+
+    # Disable interactive prompts in CI/automation contexts
+    process_env.setdefault("TF_INPUT", "false")
+
+    logger.debug("Running Terraform command: %s (cwd=%s)", " ".join(cmd), working_dir)
+
+    try:
         result = subprocess.run(
             cmd,
-            cwd=self.working_dir,
+            cwd=str(working_dir),
             capture_output=True,
             text=True,
-            timeout=self.timeout,
+            timeout=timeout,
+            env=process_env,
         )
-        if result.stdout:
-            logger.debug("stdout:\n%s", result.stdout.strip())
-        if result.returncode != 0:
-            logger.error("Command failed (rc=%d):\n%s", result.returncode, result.stderr.strip())
-            result.check_returncode()
-        return result
+    except subprocess.TimeoutExpired as exc:
+        subcommand = args[0] if args else "unknown"
+        logger.error(
+            "Terraform '%s' timed out after %d seconds in %s",
+            subcommand,
+            timeout,
+            working_dir,
+        )
+        raise TerraformTimeoutError(command=subcommand, timeout=timeout) from exc
+    except FileNotFoundError as exc:
+        # Can occur if the binary disappears between the which() check and subprocess.run()
+        raise TerraformBinaryNotFoundError() from exc
+
+    if result.returncode != 0:
+        logger.error(
+            "Terraform command failed (rc=%d):\nSTDOUT: %s\nSTDERR: %s",
+            result.returncode,
+            result.stdout.strip(),
+            result.stderr.strip(),
+        )
+        raise TerraformError(
+            f"Terraform {args[0]!r} failed with return code {result.returncode}.",
+            returncode=result.returncode,
+            stderr=result.stderr,
+        )
+
+    logger.debug("Terraform command succeeded.\nSTDOUT: %s", result.stdout.strip())
+    return result
+
+
+def terraform_init(working_dir: Path, timeout: int = DEFAULT_TIMEOUT) -> None:
+    """Run `terraform init` in the specified directory.
+
+    Args:
+        working_dir: Path to the directory containing .tf files.
+        timeout: Subprocess timeout in seconds.
+    """
+    logger.info("Initialising Terraform workspace at %s", working_dir)
+    _run_terraform(["init", "-upgrade"], working_dir=working_dir, timeout=timeout)
+
+
+def terraform_apply(
+    working_dir: Path,
+    var_file: Optional[Path] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> None:
+    """Run `terraform apply` in the specified directory.
+
+    Args:
+        working_dir: Path to the directory containing .tf files.
+        var_file: Optional path to a .tfvars file.
+        timeout: Subprocess timeout in seconds.
+    """
+    logger.info("Applying Terraform plan in %s", working_dir)
+    args = ["apply", "-auto-approve"]
+    if var_file is not None:
+        args += ["-var-file", str(var_file)]
+    _run_terraform(args, working_dir=working_dir, timeout=timeout)
+
+
+def terraform_destroy(
+    working_dir: Path,
+    var_file: Optional[Path] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> None:
+    """Run `terraform destroy` in the specified directory.
+
+    Args:
+        working_dir: Path to the directory containing .tf files.
+        var_file: Optional path to a .tfvars file.
+        timeout: Subprocess timeout in seconds.
+    """
+    logger.info("Destroying Terraform-managed resources in %s", working_dir)
+    args = ["destroy", "-auto-approve"]
+    if var_file is not None:
+        args += ["-var-file", str(var_file)]
+    _run_terraform(args, working_dir=working_dir, timeout=timeout)
+
+
+def terraform_output(working_dir: Path, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Retrieve Terraform outputs as a Python dictionary.
+
+    Args:
+        working_dir: Path to the directory containing .tf state.
+        timeout: Subprocess timeout in seconds.
+
+    Returns:
+        Dictionary of output name -> value mappings.
+    """
+    logger.info("Retrieving Terraform outputs from %s", working_dir)
+    result = _run_terraform(
+        ["output", "-json"],
+        working_dir=working_dir,
+        timeout=timeout,
+    )
+    try:
+        raw: dict = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise TerraformError(
+            "Failed to parse Terraform output as JSON."
+        ) from exc
+
+    # Flatten {name: {value: ..., type: ...}} -> {name: value}
+    return {key: meta.get("value") for key, meta in raw.items()}
