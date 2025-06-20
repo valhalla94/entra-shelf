@@ -1,253 +1,211 @@
-"""Terraform orchestration for Entra ID resource management."""
-
-import json
-import logging
 import os
-import shutil
 import subprocess
+import logging
+import shutil
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-TERRAFORM_BINARY = "terraform"
+DEFAULT_TIMEOUT = 300  # seconds
 
 
 class TerraformError(Exception):
     """Raised when a Terraform operation fails."""
-
-    def __init__(self, message: str, returncode: int = -1, stderr: str = ""):
-        super().__init__(message)
-        self.returncode = returncode
-        self.stderr = stderr
+    pass
 
 
 class TerraformNotFoundError(TerraformError):
-    """Raised when the Terraform binary cannot be found."""
-
-    def __init__(self):
-        super().__init__(
-            "Terraform binary not found. Please install Terraform and ensure it is on your PATH.",
-            returncode=-1,
-        )
+    """Raised when the Terraform binary cannot be located."""
+    pass
 
 
-def _find_terraform() -> str:
+def _get_terraform_binary() -> str:
     """Locate the Terraform binary on the system PATH.
 
     Returns:
-        Absolute path to the Terraform binary.
+        str: Absolute path to the terraform executable.
 
     Raises:
-        TerraformNotFoundError: If Terraform is not installed or not on PATH.
+        TerraformNotFoundError: If terraform is not found on PATH.
     """
-    binary = shutil.which(TERRAFORM_BINARY)
+    binary = shutil.which("terraform")
     if binary is None:
-        raise TerraformNotFoundError()
-    logger.debug("Found Terraform binary at: %s", binary)
+        raise TerraformNotFoundError(
+            "terraform binary not found on PATH. "
+            "Please install Terraform: https://developer.hashicorp.com/terraform/install"
+        )
     return binary
 
 
 def _run_terraform(
     args: list[str],
-    working_dir: str | Path,
-    capture_output: bool = True,
-    timeout: int = 300,
+    cwd: str,
+    timeout: int = DEFAULT_TIMEOUT,
+    env: Optional[dict] = None,
 ) -> subprocess.CompletedProcess:
-    """Execute a Terraform subcommand.
+    """Run a terraform subcommand and return the completed process.
 
     Args:
-        args: Terraform subcommand and flags, e.g. ["init", "-no-color"].
-        working_dir: Directory from which Terraform will be invoked.
-        capture_output: Whether to capture stdout/stderr.
-        timeout: Maximum seconds to wait for the process.
+        args: List of arguments to pass to terraform (e.g. ["init"]).
+        cwd: Working directory in which to run the command.
+        timeout: Maximum seconds to wait before killing the process.
+        env: Optional environment variables to merge with the current environment.
 
     Returns:
-        CompletedProcess instance with returncode, stdout, stderr.
+        subprocess.CompletedProcess: Result of the subprocess call.
 
     Raises:
-        TerraformNotFoundError: If Terraform binary is missing.
-        TerraformError: If the subprocess exits with a non-zero return code.
+        TerraformNotFoundError: If the terraform binary is missing.
+        TerraformError: If terraform exits with a non-zero return code or times out.
     """
-    binary = _find_terraform()
+    binary = _get_terraform_binary()
     cmd = [binary] + args
-    working_dir = Path(working_dir).resolve()
 
-    if not working_dir.exists():
-        raise TerraformError(
-            f"Working directory does not exist: {working_dir}"
-        )
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
 
-    logger.info("Running: %s (cwd=%s)", " ".join(cmd), working_dir)
+    logger.debug("Running command: %s (cwd=%s)", " ".join(cmd), cwd)
 
     try:
         result = subprocess.run(
             cmd,
-            cwd=str(working_dir),
-            capture_output=capture_output,
+            cwd=cwd,
+            env=merged_env,
+            capture_output=True,
             text=True,
             timeout=timeout,
         )
-    except FileNotFoundError:
-        # Binary disappeared between _find_terraform() and subprocess.run()
-        raise TerraformNotFoundError()
     except subprocess.TimeoutExpired as exc:
         raise TerraformError(
-            f"Terraform command timed out after {timeout}s: {' '.join(cmd)}",
-            returncode=-1,
+            f"Terraform command timed out after {timeout}s: {' '.join(cmd)}"
         ) from exc
-    except OSError as exc:
-        raise TerraformError(
-            f"OS error while running Terraform: {exc}",
-            returncode=-1,
+    except FileNotFoundError as exc:
+        # Binary disappeared between the which() check and subprocess.run()
+        raise TerraformNotFoundError(
+            f"Terraform binary not found when executing: {' '.join(cmd)}"
         ) from exc
 
     if result.returncode != 0:
-        stderr = result.stderr or ""
-        stdout = result.stdout or ""
-        logger.error(
-            "Terraform command failed (rc=%d):\nSTDOUT:\n%s\nSTDERR:\n%s",
-            result.returncode,
-            stdout,
-            stderr,
-        )
+        logger.error("Terraform stderr:\n%s", result.stderr)
         raise TerraformError(
-            f"Terraform exited with code {result.returncode}",
-            returncode=result.returncode,
-            stderr=stderr,
+            f"Terraform command failed (exit {result.returncode}): {' '.join(args)}\n"
+            f"{result.stderr.strip()}"
         )
 
-    logger.debug("Terraform output:\n%s", result.stdout)
+    logger.debug("Terraform stdout:\n%s", result.stdout)
     return result
 
 
-def init(working_dir: str | Path) -> None:
-    """Run `terraform init` in the given directory.
-
-    Args:
-        working_dir: Path to the Terraform workspace.
-
-    Raises:
-        TerraformNotFoundError: If Terraform is not installed.
-        TerraformError: If init fails.
-    """
-    _run_terraform(["init", "-no-color", "-input=false"], working_dir)
-    logger.info("Terraform init completed in %s", working_dir)
-
-
-def apply(working_dir: str | Path, auto_approve: bool = True) -> None:
-    """Run `terraform apply` in the given directory.
-
-    Args:
-        working_dir: Path to the Terraform workspace.
-        auto_approve: Pass -auto-approve flag (default True).
-
-    Raises:
-        TerraformNotFoundError: If Terraform is not installed.
-        TerraformError: If apply fails.
-    """
-    args = ["apply", "-no-color", "-input=false"]
-    if auto_approve:
-        args.append("-auto-approve")
-    _run_terraform(args, working_dir)
-    logger.info("Terraform apply completed in %s", working_dir)
-
-
-def destroy(working_dir: str | Path, auto_approve: bool = True) -> None:
-    """Run `terraform destroy` in the given directory.
-
-    Args:
-        working_dir: Path to the Terraform workspace.
-        auto_approve: Pass -auto-approve flag (default True).
-
-    Raises:
-        TerraformNotFoundError: If Terraform is not installed.
-        TerraformError: If destroy fails.
-    """
-    args = ["destroy", "-no-color", "-input=false"]
-    if auto_approve:
-        args.append("-auto-approve")
-    _run_terraform(args, working_dir)
-    logger.info("Terraform destroy completed in %s", working_dir)
-
-
-def output(working_dir: str | Path) -> dict[str, Any]:
-    """Retrieve Terraform outputs as a dictionary.
-
-    Args:
-        working_dir: Path to the Terraform workspace.
-
-    Returns:
-        Dictionary of output name -> parsed value.  Returns an empty dict
-        if there are no outputs rather than raising.
-
-    Raises:
-        TerraformNotFoundError: If Terraform is not installed.
-        TerraformError: If the output command fails for a non-empty-state reason.
-    """
-    try:
-        result = _run_terraform(
-            ["output", "-no-color", "-json"], working_dir
-        )
-    except TerraformError as exc:
-        # Exit code 1 with empty state produces no output — treat as empty.
-        if exc.returncode == 1 and "no outputs defined" in exc.stderr.lower():
-            logger.debug("No Terraform outputs defined; returning empty dict.")
-            return {}
-        raise
-
-    raw = result.stdout.strip()
-    if not raw:
-        return {}
-
-    try:
-        parsed: dict[str, Any] = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise TerraformError(
-            f"Failed to parse Terraform output JSON: {exc}"
-        ) from exc
-
-    # Unwrap the {"key": {"value": ..., "type": ...}} structure.
-    return {k: v.get("value") for k, v in parsed.items()}
-
-
 def generate_user_hcl(
+    username: str,
     display_name: str,
-    user_principal_name: str,
-    password: str,
-    group_ids: Optional[list[str]] = None,
+    tenant_domain: str,
+    groups: Optional[list[str]] = None,
+    output_dir: str = ".",
 ) -> str:
-    """Generate HCL for an Entra ID user resource.
+    """Generate a Terraform HCL file for an Entra ID user.
 
     Args:
-        display_name: Full display name of the user.
-        user_principal_name: UPN (e.g. alice@contoso.onmicrosoft.com).
-        password: Initial password for the account.
-        group_ids: Optional list of Entra group object IDs to assign.
+        username: The user principal name prefix (before the @).
+        display_name: Human-readable display name.
+        tenant_domain: Azure tenant domain (e.g. contoso.onmicrosoft.com).
+        groups: Optional list of Entra ID group display names to assign.
+        output_dir: Directory in which to write the .tf file.
 
     Returns:
-        HCL string suitable for writing to a .tf file.
+        str: Path to the generated .tf file.
     """
-    # Derive a safe Terraform resource label from the UPN local-part.
-    resource_label = user_principal_name.split("@")[0].replace(".", "_").replace("-", "_")
+    upn = f"{username}@{tenant_domain}"
+    groups = groups or []
 
-    lines = [
-        f'resource "azuread_user" "{resource_label}" {{',
-        f'  display_name        = "{display_name}"',
-        f'  user_principal_name = "{user_principal_name}"',
-        f'  password            = "{password}"',
-        '  force_password_change_next_login = true',
-        '}',
-    ]
+    group_blocks = ""
+    for group in groups:
+        safe_name = group.lower().replace(" ", "_")
+        group_blocks += (
+            f'\nresource "azuread_group_member" "{username}_{safe_name}" {{\n'
+            f'  group_object_id  = azuread_group.{safe_name}.id\n'
+            f'  member_object_id = azuread_user.{username}.object_id\n'
+            f'}}\n'
+        )
 
-    if group_ids:
-        for idx, gid in enumerate(group_ids):
-            lines += [
-                "",
-                f'resource "azuread_group_member" "{resource_label}_membership_{idx}" {{',
-                f'  group_object_id  = "{gid}"',
-                f'  member_object_id = azuread_user.{resource_label}.object_id',
-                '}',
-            ]
+    hcl = (
+        f'resource "azuread_user" "{username}" {{\n'
+        f'  user_principal_name   = "{upn}"\n'
+        f'  display_name          = "{display_name}"\n'
+        f'  mail_nickname         = "{username}"\n'
+        f'  password              = var.initial_password\n'
+        f'  force_password_change = true\n'
+        f'}}\n'
+        f'{group_blocks}'
+    )
 
-    return "\n".join(lines) + "\n"
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    tf_path = os.path.join(output_dir, f"{username}.tf")
+    with open(tf_path, "w", encoding="utf-8") as fh:
+        fh.write(hcl)
+
+    logger.info("Generated HCL file: %s", tf_path)
+    return tf_path
+
+
+def init(working_dir: str, timeout: int = DEFAULT_TIMEOUT) -> None:
+    """Run terraform init in the given directory.
+
+    Args:
+        working_dir: Path to the Terraform workspace directory.
+        timeout: Seconds before the subprocess is killed.
+
+    Raises:
+        TerraformNotFoundError: If terraform is not installed.
+        TerraformError: If init fails or times out.
+    """
+    _run_terraform(["init", "-input=false"], cwd=working_dir, timeout=timeout)
+    logger.info("terraform init completed in %s", working_dir)
+
+
+def apply(
+    working_dir: str,
+    var_file: Optional[str] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> None:
+    """Run terraform apply in the given directory.
+
+    Args:
+        working_dir: Path to the Terraform workspace directory.
+        var_file: Optional path to a .tfvars file.
+        timeout: Seconds before the subprocess is killed.
+
+    Raises:
+        TerraformNotFoundError: If terraform is not installed.
+        TerraformError: If apply fails or times out.
+    """
+    args = ["apply", "-auto-approve", "-input=false"]
+    if var_file:
+        args += ["-var-file", var_file]
+    _run_terraform(args, cwd=working_dir, timeout=timeout)
+    logger.info("terraform apply completed in %s", working_dir)
+
+
+def destroy(
+    working_dir: str,
+    var_file: Optional[str] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> None:
+    """Run terraform destroy in the given directory.
+
+    Args:
+        working_dir: Path to the Terraform workspace directory.
+        var_file: Optional path to a .tfvars file.
+        timeout: Seconds before the subprocess is killed.
+
+    Raises:
+        TerraformNotFoundError: If terraform is not installed.
+        TerraformError: If destroy fails or times out.
+    """
+    args = ["destroy", "-auto-approve", "-input=false"]
+    if var_file:
+        args += ["-var-file", var_file]
+    _run_terraform(args, cwd=working_dir, timeout=timeout)
+    logger.info("terraform destroy completed in %s", working_dir)
