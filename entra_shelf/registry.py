@@ -1,311 +1,355 @@
-"""SQLite-backed lifecycle registry for tracking Entra ID users and Docker containers."""
+"""
+registry.py - SQLite-backed lifecycle registry for entra-shelf.
+
+This module provides a lightweight, file-based registry that tracks the
+provisioning state of every user managed by entra-shelf.  All state is
+persisted in a single SQLite database so that the tool can resume after a
+restart and evaluate offboarding schedules without an external service.
+
+Schema overview::
+
+    users
+    -----
+    id             INTEGER  PRIMARY KEY AUTOINCREMENT
+    username       TEXT     UNIQUE NOT NULL
+    display_name   TEXT
+    email          TEXT
+    entra_id       TEXT     -- Azure AD object ID, populated after apply
+    state          TEXT     -- 'pending' | 'active' | 'offboarding' | 'removed'
+    container_id   TEXT     -- Docker container ID for the user's workspace
+    created_at     TEXT     -- ISO-8601 UTC timestamp
+    updated_at     TEXT     -- ISO-8601 UTC timestamp
+    offboard_at    TEXT     -- ISO-8601 UTC scheduled offboard time (nullable)
+
+Typical usage example::
+
+    from entra_shelf.registry import Registry
+
+    reg = Registry("/var/lib/entra-shelf/registry.db")
+    reg.add_user(
+        username="jdoe",
+        display_name="Jane Doe",
+        email="jdoe@contoso.onmicrosoft.com",
+    )
+    reg.set_state("jdoe", "active")
+    users_due = reg.users_due_for_offboarding()
+"""
 
 import sqlite3
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DB_PATH = Path.home() / ".entra_shelf" / "registry.db"
+# Valid lifecycle states for a managed user.
+VALID_STATES = frozenset({"pending", "active", "offboarding", "removed"})
 
-SCHEMA = """
+_CREATE_USERS_TABLE = """
 CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    upn TEXT NOT NULL UNIQUE,
-    display_name TEXT NOT NULL,
-    tenant_id TEXT NOT NULL,
-    object_id TEXT,
-    state TEXT NOT NULL DEFAULT 'provisioning',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    offboarded_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS containers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_upn TEXT NOT NULL,
-    container_id TEXT,
-    container_name TEXT NOT NULL,
-    image TEXT NOT NULL,
-    platform TEXT NOT NULL DEFAULT 'linux',
-    state TEXT NOT NULL DEFAULT 'creating',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    destroyed_at TEXT,
-    FOREIGN KEY (user_upn) REFERENCES users(upn)
-);
-
-CREATE TABLE IF NOT EXISTS terraform_states (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_upn TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    tf_state_path TEXT,
-    last_apply_at TEXT,
-    last_destroy_at TEXT,
-    status TEXT NOT NULL DEFAULT 'pending',
-    FOREIGN KEY (user_upn) REFERENCES users(upn)
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT    UNIQUE NOT NULL,
+    display_name  TEXT,
+    email         TEXT,
+    entra_id      TEXT,
+    state         TEXT    NOT NULL DEFAULT 'pending',
+    container_id  TEXT,
+    created_at    TEXT    NOT NULL,
+    updated_at    TEXT    NOT NULL,
+    offboard_at   TEXT
 );
 """
 
-USER_STATES = {
-    "provisioning",
-    "active",
-    "suspended",
-    "offboarding",
-    "offboarded",
-}
 
-CONTAINER_STATES = {
-    "creating",
-    "running",
-    "stopped",
-    "destroying",
-    "destroyed",
-}
+def _utcnow() -> str:
+    """Return the current UTC time as an ISO-8601 string."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 class RegistryError(Exception):
-    """Raised for registry-level errors."""
+    """Base exception for Registry operations.
+
+    Subclass this to distinguish between specific error categories
+    (e.g. duplicate usernames, invalid state transitions) in calling code.
+    """
+
+
+class UserNotFoundError(RegistryError):
+    """Raised when an operation targets a username that does not exist."""
+
+
+class InvalidStateError(RegistryError):
+    """Raised when an unsupported lifecycle state value is supplied."""
 
 
 class Registry:
-    """Manages lifecycle state for users and containers in a local SQLite database."""
+    """SQLite-backed store for entra-shelf user lifecycle records.
 
-    def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn: Optional[sqlite3.Connection] = None
+    All database operations are synchronous and executed within explicit
+    transactions.  The database file is created (including parent
+    directories) if it does not already exist.
 
-    def connect(self) -> None:
-        """Open the database connection and initialize schema."""
-        if self._conn is not None:
-            return
-        logger.debug("Connecting to registry at %s", self.db_path)
-        self._conn = sqlite3.connect(str(self.db_path))
+    Args:
+        db_path: Filesystem path for the SQLite database file.  Pass
+            ``":memory:"`` to use an in-memory database (useful for tests).
+
+    Example::
+
+        reg = Registry("/var/lib/entra-shelf/registry.db")
+        reg.add_user("jdoe", "Jane Doe", "jdoe@contoso.com")
+        print(reg.get_user("jdoe"))
+    """
+
+    def __init__(self, db_path: str = "entra_shelf.db"):
+        self.db_path = db_path
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._init_schema()
-
-    def close(self) -> None:
-        """Close the database connection."""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
-
-    def __enter__(self) -> "Registry":
-        self.connect()
-        return self
-
-    def __exit__(self, *_) -> None:
-        self.close()
-
-    def _init_schema(self) -> None:
-        """Create tables if they don't already exist."""
-        self._conn.executescript(SCHEMA)
-        self._conn.commit()
-        logger.debug("Schema initialized.")
-
-    def _now(self) -> str:
-        return datetime.utcnow().isoformat()
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._migrate()
+        logger.debug("Registry opened at '%s'", db_path)
 
     # ------------------------------------------------------------------
-    # User operations
+    # Schema management
+    # ------------------------------------------------------------------
+
+    def _migrate(self) -> None:
+        """Apply schema migrations to bring the database up to date.
+
+        Currently only creates the ``users`` table if it does not exist.
+        Future versions may add additional migration steps.
+        """
+        with self._conn:
+            self._conn.execute(_CREATE_USERS_TABLE)
+        logger.debug("Schema migration complete")
+
+    # ------------------------------------------------------------------
+    # User CRUD
     # ------------------------------------------------------------------
 
     def add_user(
         self,
-        upn: str,
+        username: str,
         display_name: str,
-        tenant_id: str,
-        object_id: Optional[str] = None,
+        email: str,
+        offboard_at: Optional[str] = None,
     ) -> int:
-        """Insert a new user record and return the row id."""
-        now = self._now()
+        """Insert a new user record with state ``'pending'``.
+
+        Args:
+            username: Short username / UPN prefix used as the unique key
+                (e.g. ``"jdoe"``).
+            display_name: Human-readable full name (e.g. ``"Jane Doe"``).
+            email: Primary SMTP / UPN address
+                (e.g. ``"jdoe@contoso.onmicrosoft.com"``).
+            offboard_at: Optional ISO-8601 UTC timestamp at which automated
+                offboarding should be triggered.  ``None`` means the user
+                will not be offboarded automatically.
+
+        Returns:
+            The auto-incremented primary key ``id`` of the inserted row.
+
+        Raises:
+            RegistryError: If a user with the same *username* already exists
+                (wraps ``sqlite3.IntegrityError``).
+        """
+        now = _utcnow()
         try:
-            cur = self._conn.execute(
-                """
-                INSERT INTO users (upn, display_name, tenant_id, object_id, state, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'provisioning', ?, ?)
-                """,
-                (upn, display_name, tenant_id, object_id, now, now),
-            )
-            self._conn.commit()
-            logger.info("Registered user %s (row %d)", upn, cur.lastrowid)
-            return cur.lastrowid
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO users
+                        (username, display_name, email, state, created_at, updated_at, offboard_at)
+                    VALUES
+                        (?, ?, ?, 'pending', ?, ?, ?)
+                    """,
+                    (username, display_name, email, now, now, offboard_at),
+                )
+            logger.info("Registered user '%s' (id=%d)", username, cursor.lastrowid)
+            return cursor.lastrowid
         except sqlite3.IntegrityError as exc:
-            raise RegistryError(f"User '{upn}' already exists in registry.") from exc
+            raise RegistryError(f"User '{username}' already exists in the registry.") from exc
 
-    def get_user(self, upn: str) -> Optional[Dict[str, Any]]:
-        """Fetch a single user record by UPN."""
+    def get_user(self, username: str) -> Dict:
+        """Retrieve a single user record by *username*.
+
+        Args:
+            username: The username to look up.
+
+        Returns:
+            A dictionary with keys matching the ``users`` table columns.
+
+        Raises:
+            UserNotFoundError: If no record with *username* exists.
+        """
         row = self._conn.execute(
-            "SELECT * FROM users WHERE upn = ?", (upn,)
+            "SELECT * FROM users WHERE username = ?", (username,)
         ).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            raise UserNotFoundError(f"No registry entry found for user '{username}'.")
+        return dict(row)
 
-    def list_users(
-        self, state: Optional[str] = None, tenant_id: Optional[str] = None
-    ) -> List[Dict[str, Any]]:
-        """Return all users, optionally filtered by state or tenant."""
-        query = "SELECT * FROM users WHERE 1=1"
-        params: list = []
+    def list_users(self, state: Optional[str] = None) -> List[Dict]:
+        """Return all user records, optionally filtered by *state*.
+
+        Args:
+            state: When provided, only records with a matching ``state``
+                value are returned.  Must be one of ``'pending'``,
+                ``'active'``, ``'offboarding'``, or ``'removed'``.
+                Pass ``None`` (default) to return all records.
+
+        Returns:
+            A list of dicts, each representing one user row.  May be empty.
+
+        Raises:
+            InvalidStateError: If *state* is not a recognised lifecycle state.
+        """
+        if state is not None and state not in VALID_STATES:
+            raise InvalidStateError(
+                f"'{state}' is not a valid state. Choose from: {sorted(VALID_STATES)}"
+            )
         if state:
-            query += " AND state = ?"
-            params.append(state)
-        if tenant_id:
-            query += " AND tenant_id = ?"
-            params.append(tenant_id)
-        rows = self._conn.execute(query, params).fetchall()
+            rows = self._conn.execute(
+                "SELECT * FROM users WHERE state = ? ORDER BY created_at", (state,)
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM users ORDER BY created_at"
+            ).fetchall()
         return [dict(r) for r in rows]
 
-    def update_user_state(self, upn: str, state: str) -> None:
-        """Transition a user to a new lifecycle state."""
-        if state not in USER_STATES:
-            raise RegistryError(
-                f"Invalid user state '{state}'. Must be one of: {USER_STATES}"
-            )
-        now = self._now()
-        extra_fields = ""
-        if state == "offboarded":
-            extra_fields = ", offboarded_at = ?"
-            self._conn.execute(
-                f"UPDATE users SET state = ?, updated_at = ?{extra_fields} WHERE upn = ?",
-                (state, now, now, upn),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE users SET state = ?, updated_at = ? WHERE upn = ?",
-                (state, now, upn),
-            )
-        self._conn.commit()
-        logger.info("User %s transitioned to state '%s'", upn, state)
-
-    def set_user_object_id(self, upn: str, object_id: str) -> None:
-        """Store the Entra object ID after successful Terraform apply."""
-        now = self._now()
-        self._conn.execute(
-            "UPDATE users SET object_id = ?, updated_at = ? WHERE upn = ?",
-            (object_id, now, upn),
-        )
-        self._conn.commit()
-
     # ------------------------------------------------------------------
-    # Container operations
+    # State management
     # ------------------------------------------------------------------
 
-    def add_container(
-        self,
-        user_upn: str,
-        container_name: str,
-        image: str,
-        platform: str = "linux",
-    ) -> int:
-        """Register a container record and return the row id."""
-        now = self._now()
-        cur = self._conn.execute(
-            """
-            INSERT INTO containers (user_upn, container_name, image, platform, state, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'creating', ?, ?)
-            """,
-            (user_upn, container_name, image, platform, now, now),
-        )
-        self._conn.commit()
-        logger.info("Registered container '%s' for user %s", container_name, user_upn)
-        return cur.lastrowid
+    def set_state(self, username: str, state: str) -> None:
+        """Update the lifecycle *state* for *username*.
 
-    def update_container_id(self, container_name: str, container_id: str) -> None:
-        """Store the Docker container ID once the container is created."""
-        now = self._now()
-        self._conn.execute(
-            "UPDATE containers SET container_id = ?, updated_at = ? WHERE container_name = ?",
-            (container_id, now, container_name),
-        )
-        self._conn.commit()
+        Args:
+            username: The username whose state should be updated.
+            state: New lifecycle state.  Must be one of ``'pending'``,
+                ``'active'``, ``'offboarding'``, or ``'removed'``.
 
-    def update_container_state(self, container_name: str, state: str) -> None:
-        """Transition a container to a new state."""
-        if state not in CONTAINER_STATES:
-            raise RegistryError(
-                f"Invalid container state '{state}'. Must be one of: {CONTAINER_STATES}"
+        Raises:
+            InvalidStateError: If *state* is not a recognised value.
+            UserNotFoundError: If *username* does not exist in the registry.
+        """
+        if state not in VALID_STATES:
+            raise InvalidStateError(
+                f"'{state}' is not a valid state. Choose from: {sorted(VALID_STATES)}"
             )
-        now = self._now()
-        extra_fields = ""
-        if state == "destroyed":
-            extra_fields = ", destroyed_at = ?"
+        self._assert_exists(username)
+        with self._conn:
             self._conn.execute(
-                f"UPDATE containers SET state = ?, updated_at = ?{extra_fields} WHERE container_name = ?",
-                (state, now, now, container_name),
+                "UPDATE users SET state = ?, updated_at = ? WHERE username = ?",
+                (state, _utcnow(), username),
             )
-        else:
-            self._conn.execute(
-                "UPDATE containers SET state = ?, updated_at = ? WHERE container_name = ?",
-                (state, now, container_name),
-            )
-        self._conn.commit()
-        logger.info("Container '%s' transitioned to state '%s'", container_name, state)
+        logger.info("User '%s' state -> '%s'", username, state)
 
-    def get_containers_for_user(self, user_upn: str) -> List[Dict[str, Any]]:
-        """Return all container records for the given user."""
+    def set_entra_id(self, username: str, entra_id: str) -> None:
+        """Persist the Azure AD object ID returned after Terraform apply.
+
+        Args:
+            username: The username to update.
+            entra_id: The Azure AD object (GUID) for the provisioned user.
+
+        Raises:
+            UserNotFoundError: If *username* does not exist in the registry.
+        """
+        self._assert_exists(username)
+        with self._conn:
+            self._conn.execute(
+                "UPDATE users SET entra_id = ?, updated_at = ? WHERE username = ?",
+                (entra_id, _utcnow(), username),
+            )
+        logger.debug("Set entra_id for '%s': %s", username, entra_id)
+
+    def set_container_id(self, username: str, container_id: str) -> None:
+        """Store the Docker container ID for *username*'s workspace container.
+
+        Args:
+            username: The username to update.
+            container_id: Short or full Docker container ID or name.
+
+        Raises:
+            UserNotFoundError: If *username* does not exist in the registry.
+        """
+        self._assert_exists(username)
+        with self._conn:
+            self._conn.execute(
+                "UPDATE users SET container_id = ?, updated_at = ? WHERE username = ?",
+                (container_id, _utcnow(), username),
+            )
+        logger.debug("Set container_id for '%s': %s", username, container_id)
+
+    # ------------------------------------------------------------------
+    # Offboarding helpers
+    # ------------------------------------------------------------------
+
+    def users_due_for_offboarding(self) -> List[Dict]:
+        """Return active users whose ``offboard_at`` time has passed.
+
+        Queries for all records where:
+        - ``state`` is ``'active'``
+        - ``offboard_at`` is not ``NULL``
+        - ``offboard_at`` <= current UTC time
+
+        Returns:
+            A (possibly empty) list of user dicts ready for offboarding.
+        """
+        now = _utcnow()
         rows = self._conn.execute(
-            "SELECT * FROM containers WHERE user_upn = ?", (user_upn,)
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    # ------------------------------------------------------------------
-    # Terraform state operations
-    # ------------------------------------------------------------------
-
-    def upsert_terraform_state(
-        self,
-        user_upn: str,
-        workspace: str,
-        tf_state_path: Optional[str] = None,
-    ) -> None:
-        """Insert or update the Terraform state record for a user workspace."""
-        now = self._now()
-        existing = self._conn.execute(
-            "SELECT id FROM terraform_states WHERE user_upn = ? AND workspace = ?",
-            (user_upn, workspace),
-        ).fetchone()
-        if existing:
-            self._conn.execute(
-                """
-                UPDATE terraform_states
-                SET tf_state_path = ?, last_apply_at = ?, status = 'applied'
-                WHERE user_upn = ? AND workspace = ?
-                """,
-                (tf_state_path, now, user_upn, workspace),
-            )
-        else:
-            self._conn.execute(
-                """
-                INSERT INTO terraform_states (user_upn, workspace, tf_state_path, last_apply_at, status)
-                VALUES (?, ?, ?, ?, 'applied')
-                """,
-                (user_upn, workspace, tf_state_path, now),
-            )
-        self._conn.commit()
-        logger.info("Terraform state upserted for %s / %s", user_upn, workspace)
-
-    def mark_terraform_destroyed(self, user_upn: str, workspace: str) -> None:
-        """Record that Terraform resources for this workspace have been destroyed."""
-        now = self._now()
-        self._conn.execute(
             """
-            UPDATE terraform_states
-            SET last_destroy_at = ?, status = 'destroyed'
-            WHERE user_upn = ? AND workspace = ?
+            SELECT * FROM users
+            WHERE state = 'active'
+              AND offboard_at IS NOT NULL
+              AND offboard_at <= ?
+            ORDER BY offboard_at
             """,
-            (now, user_upn, workspace),
-        )
-        self._conn.commit()
-        logger.info("Terraform state marked destroyed for %s / %s", user_upn, workspace)
+            (now,),
+        ).fetchall()
+        users = [dict(r) for r in rows]
+        if users:
+            logger.info(
+                "%d user(s) due for offboarding as of %s", len(users), now
+            )
+        return users
 
-    def get_terraform_state(self, user_upn: str, workspace: str) -> Optional[Dict[str, Any]]:
-        """Fetch the Terraform state record for a user and workspace."""
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    def _assert_exists(self, username: str) -> None:
+        """Raise :exc:`UserNotFoundError` if *username* is not registered.
+
+        Args:
+            username: Username to verify.
+
+        Raises:
+            UserNotFoundError: When no matching row is found.
+        """
         row = self._conn.execute(
-            "SELECT * FROM terraform_states WHERE user_upn = ? AND workspace = ?",
-            (user_upn, workspace),
+            "SELECT id FROM users WHERE username = ?", (username,)
         ).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            raise UserNotFoundError(f"No registry entry found for user '{username}'.")
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection.
+
+        Should be called when the registry is no longer needed, especially
+        in long-running daemon processes, to release file handles cleanly.
+        """
+        self._conn.close()
+        logger.debug("Registry connection closed.")
+
+    def __enter__(self):
+        """Support usage as a context manager."""
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """Close the registry connection on context exit."""
+        self.close()
+        return False
