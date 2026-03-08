@@ -1,200 +1,188 @@
-"""entra-shelf: M365/Entra ID lifecycle management CLI."""
+"""
+cli.py - Command-line interface for entra-shelf.
 
-import argparse
+Provides commands for provisioning, offboarding, and inspecting
+Entra ID / M365 user lifecycle resources.
+"""
+
 import logging
 import sys
-from datetime import datetime, timedelta
 
-from entra_shelf.db import LifecycleDB
-from entra_shelf.terraform import TerraformManager
-from entra_shelf.docker_manager import DockerManager
-from entra_shelf.entra import EntraClient
+import click
+
+from entra_shelf.container import (
+    ContainerConfig,
+    detect_host_platform,
+    destroy_container,
+    get_container_status,
+    provision_container,
+)
+from entra_shelf.registry import RegistryDB
+from entra_shelf.terraform import (
+    apply_terraform,
+    destroy_terraform,
+    generate_user_hcl,
+    write_hcl_file,
+)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
-def cmd_onboard(args: argparse.Namespace) -> int:
-    """Provision a new user: Terraform + Entra ID + Docker workspace."""
-    db = LifecycleDB()
-    tf = TerraformManager()
-    docker = DockerManager()
-    entra = EntraClient()
+@click.group()
+@click.version_option(package_name="entra-shelf")
+def cli():
+    """entra-shelf: Entra ID / M365 lifecycle management via Terraform and Docker."""
 
-    upn = args.upn
-    display_name = args.display_name
-    license_sku = args.license
 
-    if db.get_user(upn):
-        log.error("User %s already exists in registry.", upn)
-        return 1
+@cli.command("provision")
+@click.option("--user-id", required=True, help="Unique identifier for the user.")
+@click.option("--display-name", required=True, help="Display name for the Entra ID user.")
+@click.option("--upn", required=True, help="User principal name (email).")
+@click.option("--tenant-id", required=True, envvar="ENTRA_TENANT_ID", help="Azure tenant ID.")
+@click.option("--client-id", required=True, envvar="ENTRA_CLIENT_ID", help="Service principal client ID.")
+@click.option("--client-secret", required=True, envvar="ENTRA_CLIENT_SECRET", help="Service principal client secret.")
+@click.option("--access-token", default="", envvar="ENTRA_ACCESS_TOKEN", help="Pre-obtained access token.")
+@click.option("--roles", default="", help="Comma-separated list of roles to assign.")
+@click.option("--platform", "host_platform", default=None, type=click.Choice(["linux", "windows"]), help="Container base image platform.")
+@click.option("--work-dir", default="./tf_workspace", help="Terraform working directory.")
+@click.option("--db-path", default="entra_shelf.db", help="Path to the SQLite registry database.")
+def provision(
+    user_id,
+    display_name,
+    upn,
+    tenant_id,
+    client_id,
+    client_secret,
+    access_token,
+    roles,
+    host_platform,
+    work_dir,
+    db_path,
+):
+    """Provision an Entra ID user with Terraform and a scoped Docker container."""
+    role_list = [r.strip() for r in roles.split(",") if r.strip()]
+    resolved_platform = host_platform or detect_host_platform()
 
-    log.info("Generating Terraform config for %s ...", upn)
-    tf_dir = tf.generate_user_config(upn=upn, display_name=display_name)
-
-    log.info("Applying Terraform (this may take a moment) ...")
-    tf.apply(tf_dir)
-
-    log.info("Assigning license %s to %s ...", license_sku, upn)
-    user_id = entra.get_user_id(upn)
-    entra.assign_license(user_id, license_sku)
-
-    log.info("Spinning up Docker workspace for %s ...", upn)
-    container_id = docker.create_user_workspace(
+    # --- Terraform HCL generation and apply ---
+    logger.info("Generating Terraform HCL for user '%s'.", user_id)
+    hcl_content = generate_user_hcl(
+        user_id=user_id,
+        display_name=display_name,
         upn=upn,
-        base_image=args.image,
+        tenant_id=tenant_id,
+        client_id=client_id,
+        client_secret=client_secret,
+    )
+    hcl_path = write_hcl_file(work_dir=work_dir, user_id=user_id, content=hcl_content)
+    logger.info("HCL written to '%s'.", hcl_path)
+
+    tf_result = apply_terraform(work_dir=work_dir)
+    if not tf_result.success:
+        click.echo(f"[ERROR] Terraform apply failed: {tf_result.error}", err=True)
+        sys.exit(1)
+    click.echo(f"[OK] Terraform apply succeeded for user '{user_id}'.")
+
+    # --- Container provisioning ---
+    container_cfg = ContainerConfig(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        client_id=client_id,
+        client_secret=client_secret,
+        access_token=access_token,
+        roles=role_list,
+        platform=resolved_platform,
+    )
+    container_result = provision_container(container_cfg)
+    if not container_result.success:
+        click.echo(
+            f"[ERROR] Container provisioning failed: {container_result.error}", err=True
+        )
+        sys.exit(1)
+    click.echo(
+        f"[OK] Container '{container_result.container_name}' started "
+        f"(ID: {(container_result.container_id or '')[:12]})."
     )
 
-    expires_at = None
-    if args.expires_days:
-        expires_at = datetime.utcnow() + timedelta(days=args.expires_days)
-
-    db.add_user(
+    # --- Registry ---
+    db = RegistryDB(db_path)
+    db.upsert_user(
+        user_id=user_id,
         upn=upn,
         display_name=display_name,
-        license_sku=license_sku,
-        container_id=container_id,
-        tf_dir=str(tf_dir),
-        expires_at=expires_at,
+        tenant_id=tenant_id,
+        container_name=container_result.container_name,
+        state="active",
     )
-
-    log.info("Onboarding complete for %s (container: %s)", upn, container_id[:12])
-    return 0
+    click.echo(f"[OK] User '{user_id}' registered in lifecycle registry.")
 
 
-def cmd_offboard(args: argparse.Namespace) -> int:
-    """Revoke licenses, disable account, destroy Terraform resources."""
-    db = LifecycleDB()
-    tf = TerraformManager()
-    docker = DockerManager()
-    entra = EntraClient()
+@cli.command("offboard")
+@click.option("--user-id", required=True, help="User ID to offboard.")
+@click.option("--work-dir", default="./tf_workspace", help="Terraform working directory.")
+@click.option("--db-path", default="entra_shelf.db", help="Path to the SQLite registry database.")
+def offboard(user_id, work_dir, db_path):
+    """Offboard a user: destroy container, revoke Terraform resources, update registry."""
+    db = RegistryDB(db_path)
+    user = db.get_user(user_id)
+    if user is None:
+        click.echo(f"[ERROR] User '{user_id}' not found in registry.", err=True)
+        sys.exit(1)
 
-    upn = args.upn
-    record = db.get_user(upn)
-    if not record:
-        log.error("User %s not found in registry.", upn)
-        return 1
+    container_name = user.get("container_name") or f"entra-shelf-{user_id}"
 
-    log.info("Revoking license for %s ...", upn)
-    user_id = entra.get_user_id(upn)
-    entra.revoke_license(user_id, record["license_sku"])
+    # Destroy container
+    container_result = destroy_container(container_name)
+    if container_result.success:
+        click.echo(f"[OK] Container '{container_name}' destroyed.")
+    else:
+        click.echo(
+            f"[WARN] Container removal issue: {container_result.error}", err=True
+        )
 
-    log.info("Disabling Entra ID account for %s ...", upn)
-    entra.disable_account(user_id)
+    # Destroy Terraform resources
+    tf_result = destroy_terraform(work_dir=work_dir, user_id=user_id)
+    if not tf_result.success:
+        click.echo(f"[ERROR] Terraform destroy failed: {tf_result.error}", err=True)
+        sys.exit(1)
+    click.echo(f"[OK] Terraform resources destroyed for user '{user_id}'.")
 
-    log.info("Stopping and removing Docker workspace ...", )
-    docker.remove_workspace(record["container_id"])
-
-    log.info("Destroying Terraform resources ...")
-    tf.destroy(record["tf_dir"])
-
-    db.set_state(upn, "offboarded")
-    log.info("Offboarding complete for %s.", upn)
-    return 0
-
-
-def cmd_list(args: argparse.Namespace) -> int:
-    """List all users and their lifecycle state."""
-    db = LifecycleDB()
-    users = db.list_users()
-    if not users:
-        print("No users tracked.")
-        return 0
-
-    fmt = "{:<40} {:<15} {:<12} {}"
-    print(fmt.format("UPN", "LICENSE", "STATE", "EXPIRES"))
-    print("-" * 80)
-    for u in users:
-        expires = u["expires_at"] or "never"
-        print(fmt.format(u["upn"], u["license_sku"], u["state"], expires))
-    return 0
-
-
-def cmd_status(args: argparse.Namespace) -> int:
-    """Show details for a specific user."""
-    db = LifecycleDB()
-    record = db.get_user(args.upn)
-    if not record:
-        log.error("User %s not found.", args.upn)
-        return 1
-    for key, val in record.items():
-        print(f"  {key:<20}: {val}")
-    return 0
-
-
-def cmd_cleanup(args: argparse.Namespace) -> int:
-    """Offboard all users whose expiry has passed."""
-    db = LifecycleDB()
-    expired = db.get_expired_users()
-    if not expired:
-        log.info("No expired users found.")
-        return 0
-
-    for user in expired:
-        upn = user["upn"]
-        if args.dry_run:
-            log.info("[dry-run] Would offboard %s (expired: %s)", upn, user["expires_at"])
-        else:
-            log.info("Offboarding expired user %s ...", upn)
-            ns = argparse.Namespace(upn=upn)
-            cmd_offboard(ns)
-    return 0
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="entra-shelf",
-        description="Automate M365/Entra ID user lifecycle management.",
+    # Update registry
+    db.upsert_user(
+        user_id=user_id,
+        upn=user.get("upn", ""),
+        display_name=user.get("display_name", ""),
+        tenant_id=user.get("tenant_id", ""),
+        container_name=container_name,
+        state="offboarded",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    # onboard
-    p_on = sub.add_parser("onboard", help="Provision a new user")
-    p_on.add_argument("--upn", required=True, help="User principal name (email)")
-    p_on.add_argument("--display-name", required=True, help="Full display name")
-    p_on.add_argument("--license", default="E3", help="M365 license SKU (default: E3)")
-    p_on.add_argument("--image", default="ubuntu:22.04", help="Docker base image")
-    p_on.add_argument("--expires-days", type=int, default=None,
-                      help="Auto-offboard after N days")
-
-    # offboard
-    p_off = sub.add_parser("offboard", help="Offboard and clean up a user")
-    p_off.add_argument("--upn", required=True)
-
-    # list
-    sub.add_parser("list", help="List all tracked users")
-
-    # status
-    p_st = sub.add_parser("status", help="Show lifecycle details for a user")
-    p_st.add_argument("--upn", required=True)
-
-    # cleanup
-    p_cl = sub.add_parser("cleanup", help="Offboard all expired users")
-    p_cl.add_argument("--dry-run", action="store_true",
-                      help="Preview without making changes")
-
-    return parser
+    click.echo(f"[OK] User '{user_id}' marked as offboarded in registry.")
 
 
-COMMAND_MAP = {
-    "onboard": cmd_onboard,
-    "offboard": cmd_offboard,
-    "list": cmd_list,
-    "status": cmd_status,
-    "cleanup": cmd_cleanup,
-}
+@cli.command("status")
+@click.option("--user-id", required=True, help="User ID to inspect.")
+@click.option("--db-path", default="entra_shelf.db", help="Path to the SQLite registry database.")
+def status(user_id, db_path):
+    """Show lifecycle status and container state for a user."""
+    db = RegistryDB(db_path)
+    user = db.get_user(user_id)
+    if user is None:
+        click.echo(f"[ERROR] User '{user_id}' not found in registry.", err=True)
+        sys.exit(1)
 
+    container_name = user.get("container_name") or f"entra-shelf-{user_id}"
+    container_state = get_container_status(container_name) or "unknown"
 
-def main() -> None:
-    parser = build_parser()
-    args = parser.parse_args()
-    handler = COMMAND_MAP[args.command]
-    sys.exit(handler(args))
+    click.echo(f"User ID       : {user_id}")
+    click.echo(f"UPN           : {user.get('upn', 'N/A')}")
+    click.echo(f"Display Name  : {user.get('display_name', 'N/A')}")
+    click.echo(f"Tenant ID     : {user.get('tenant_id', 'N/A')}")
+    click.echo(f"Lifecycle State: {user.get('state', 'N/A')}")
+    click.echo(f"Container     : {container_name} [{container_state}]")
 
 
 if __name__ == "__main__":
-    main()
+    cli()
