@@ -1,5 +1,13 @@
 # entra-shelf
 
+[![CI Quality Checks](https://github.com/valhalla94/entra-shelf/actions/workflows/ci.yml/badge.svg)](https://github.com/valhalla94/entra-shelf/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.9+-3776AB.svg?logo=python)](https://www.python.org/)
+[![Terraform](https://img.shields.io/badge/Terraform->=1.0-623CE4.svg?logo=terraform)](https://www.terraform.io/)
+[![Docker](https://img.shields.io/badge/Docker-20.10+-2496ED.svg?logo=docker)](https://www.docker.com/)
+
+
+
 A Python tool that automates Microsoft 365 and Entra ID lifecycle management through Terraform-backed Docker containers on Linux/Windows.
 
 ## Overview
